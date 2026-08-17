@@ -16,6 +16,10 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "Affiliate Video & Ranking System",
   description: "Automated Affiliate Product Ranking & Video Generation System",
+  other: {
+    "tiktok-developers-site-verification": "TQSREvQwy7AiiVBFoJhUJ2OCgEVz5ODd",
+    "tiktok:site_verification": "tiktok-developers-site-verification=TQSREvQwy7AiiVBFoJhUJ2OCgEVz5ODd",
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
