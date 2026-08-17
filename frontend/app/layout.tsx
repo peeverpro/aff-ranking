@@ -17,8 +17,8 @@ export const metadata: Metadata = {
   title: "Affiliate Video & Ranking System",
   description: "Automated Affiliate Product Ranking & Video Generation System",
   other: {
-    "tiktok-developers-site-verification": "TQSREvQwy7AiiVBFoJhUJ2OCgEVz5ODd",
-    "tiktok:site_verification": "tiktok-developers-site-verification=TQSREvQwy7AiiVBFoJhUJ2OCgEVz5ODd",
+    "tiktok-developers-site-verification": "1xNtX3v0n3H9D6eYyPD6B1VjlMki0GSy",
+    "tiktok:site_verification": "tiktok-developers-site-verification=1xNtX3v0n3H9D6eYyPD6B1VjlMki0GSy",
   },
 };
 
