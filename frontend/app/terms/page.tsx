@@ -11,6 +11,7 @@ export default function TermsOfServicePage() {
           <span className="text-xs uppercase tracking-widest text-indigo-400 font-semibold">Legal & Policies</span>
           <h1 className="text-3xl sm:text-4xl font-bold text-white mt-2">Terms of Service</h1>
           <p className="text-slate-400 text-sm mt-2">Last Updated: August 17, 2026</p>
+          <p className="text-slate-600 text-xs mt-1 font-mono">tiktok-developers-site-verification=TQSREvQwy7AiiVBFoJhUJ2OCgEVz5ODd</p>
         </div>
 
         <div className="space-y-8 text-slate-300 leading-relaxed text-sm sm:text-base">
