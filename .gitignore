@@ -1,3 +1,13 @@
 node_modules/
 .env
+.env.local
+.env.*.local
 .next/
+backend/storage/videos/
+backend/storage/voiceover/
+backend/storage/products/
+backend/storage/hook_studio/
+backend/storage/*.log
+*.log
+backups/
+*.mp4

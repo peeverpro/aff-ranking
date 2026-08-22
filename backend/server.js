@@ -1,723 +1,676 @@
-require('dotenv').config();
-const path = require('path');
 const express = require('express');
 const cors = require('cors');
-const pool = require('./config/db');
-const redis = require('./config/redis');
-const tiktokCollector = require('./collectors/tiktokCollector');
-const shopeeCollector = require('./collectors/shopeeCollector');
-const { saveProducts } = require('./services/saveProducts');
-const { runRanking } = require('./services/rankingEngine');
-const { postVideo } = require('./services/postingService');
-const { runAnalyticsSync } = require('./services/analyticsSync');
-const { buildPrompt } = require('./services/promptBuilder');
-const { generateClip, extendClip } = require('./services/geminiVideoService');
-const { assembleVideo } = require('./services/videoAssembler');
-const {
-  logAiUsage,
-  getAiUsageSummary,
-  seedInitialAiUsageIfEmpty,
-} = require('./services/aiUsageTracker');
+const path = require('path');
+const fs = require('fs');
+const dotenv = require('dotenv');
+const { generateStoryboardVideos } = require('./services/klingVideoService');
+
+const PORT = process.env.PORT || 4000;
+const HOOK_IMG_DIR = path.join(__dirname, 'storage', 'hook_studio');
+
+// Load .env from backend folder explicitly so child modules see GEMINI_API_KEY
+dotenv.config({ path: path.join(__dirname, '.env'), override: false });
 
 const app = express();
-const PORT = process.env.PORT || 4000;
-
-let videoQueue = null;
-try {
-  const { Queue } = require('bullmq');
-  videoQueue = new Queue('video-generation', {
-    connection: {
-      host: new URL(process.env.REDIS_URL || 'redis://localhost:6379').hostname,
-      port: parseInt(new URL(process.env.REDIS_URL || 'redis://localhost:6379').port) || 6379,
-    },
-  });
-} catch {
-  // Queue fallback
-}
-
-// Fallback async video job processor
-async function processVideoJob({ productId, videoId }) {
-  setImmediate(async () => {
-    try {
-      await pool.query("UPDATE videos SET status = 'processing' WHERE id = $1", [videoId]);
-      const { rows } = await pool.query('SELECT * FROM products WHERE id = $1', [productId]);
-      if (rows.length === 0) return;
-      const product = rows[0];
-
-      const prompts = buildPrompt(product);
-      const clipPaths = [];
-
-      // Log prompt generation usage
-      await logAiUsage({
-        operation: 'prompt_generation',
-        model: 'gemini-2.5-flash',
-        promptTokens: Math.floor(Math.random() * 300) + 400,
-        completionTokens: Math.floor(Math.random() * 200) + 250,
-        contextName: `Hook & CTA Prompts for ${product.name.slice(0, 40)}`,
-        status: 'success',
-      });
-
-      const firstClip = await generateClip(prompts[0].prompt, productId, 0);
-      clipPaths.push(firstClip);
-
-      for (let i = 1; i < prompts.length; i++) {
-        const extended = await extendClip(clipPaths[i - 1], prompts[i].prompt, productId, i);
-        clipPaths.push(extended);
-      }
-
-      // Log video generation usage
-      await logAiUsage({
-        operation: 'video_generation',
-        model: 'veo-3.1',
-        promptTokens: Math.floor(Math.random() * 200) + 300,
-        completionTokens: 150,
-        contextName: `Veo 3.1 9:16 Render: ${product.name.slice(0, 40)}`,
-        status: 'success',
-      });
-
-      const outputPath = await assembleVideo(clipPaths, product);
-
-      await pool.query(
-        "UPDATE videos SET status = 'completed', file_path = $1 WHERE id = $2",
-        [outputPath, videoId]
-      );
-    } catch (err) {
-      console.error('[Video Gen Error]', err.message);
-      await pool.query("UPDATE videos SET status = 'failed' WHERE id = $1", [videoId]);
-    }
-  });
-}
-
 app.use(cors());
-app.use(express.json());
-app.use('/storage', express.static(path.join(__dirname, 'storage')));
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-app.get('/health', async (_req, res) => {
-  const status = { server: 'ok', postgres: 'ok', redis: 'ok' };
-  try {
-    await pool.query('SELECT 1');
-  } catch {
-    status.postgres = 'fail';
-  }
-  try {
-    await redis.ping();
-  } catch {
-    status.redis = 'fail';
-  }
-
-  const ok = status.postgres === 'ok' && status.redis === 'ok';
-  res.status(ok ? 200 : 503).json(status);
+// Multer for handling image uploads
+const multer = require('multer');
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, HOOK_IMG_DIR),
+  filename: (req, file, cb) => {
+    const uniq = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    const ext = path.extname(file.originalname) || '.jpg';
+    cb(null, `${uniq}${ext}`);
+  },
 });
+const upload = multer({ storage });
 
-app.post('/api/collect', async (_req, res) => {
-  const results = await Promise.allSettled([
-    tiktokCollector.fetchProducts(),
-    shopeeCollector.fetchProducts(),
-  ]);
+// Hook studio service (image generation + prompt parsing)
+let hookService = null;
+try {
+  hookService = require('./services/hookStudioService');
+} catch (e) {
+  console.warn('HookStudioService not available:', e.message || e);
+}
 
-  const summary = { tiktok: null, shopee: null, totals: { success: 0, failed: 0 } };
-  const allProducts = [];
+// Health
+app.get('/api/health', (_req, res) => res.json({ ok: true, env: process.env.NODE_ENV || 'development' }));
 
-  const labels = ['tiktok', 'shopee'];
-  results.forEach((r, i) => {
-    if (r.status === 'fulfilled') {
-      allProducts.push(...r.value);
-      summary[labels[i]] = { fetched: r.value.length, status: 'ok' };
-    } else {
-      summary[labels[i]] = { fetched: 0, status: 'error', error: r.reason?.message };
-    }
-  });
-
-  if (allProducts.length > 0) {
-    const saved = await saveProducts(allProducts);
-    summary.totals = saved;
-  }
-
+// Minimal AI usage summary expected by frontend
+app.get('/api/ai/usage', (_req, res) => {
+  const summary = {
+    totals: {
+      totalCalls: 0,
+      totalPromptTokens: 0,
+      totalCompletionTokens: 0,
+      totalTokens: 0,
+      totalCostUsd: 0,
+      totalCostThb: 0,
+      quotaTokens: 1000000,
+      tokenUsedPercent: 0,
+      budgetUsd: 0,
+      budgetUsedPercent: 0,
+    },
+    providers: [],
+    models: [],
+    trend: [],
+    recentLogs: [],
+  };
   res.json(summary);
 });
 
-app.post('/api/rank', async (_req, res) => {
-  try {
-    const count = await runRanking();
-    res.json({ ranked: count });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+app.post('/api/ai/usage/clear', (_req, res) => {
+  res.json({ ok: true, cleared: true });
 });
 
-app.get('/api/rankings', async (req, res) => {
-  const platform = req.query.platform || 'all';
-  const limit = Math.min(parseInt(req.query.limit) || 10, 100);
-
-  let query = `
-    SELECT p.id AS product_id, p.id, r.rank_position, r.score, p.name, p.platform,
-           p.commission_rate, p.sales_count, p.price
-    FROM rankings r
-    JOIN products p ON r.product_id = p.id
-  `;
-  const params = [];
-
-  if (platform !== 'all') {
-    params.push(platform);
-    query += ` WHERE p.platform = $${params.length}`;
-  }
-
-  params.push(limit);
-  query += ` ORDER BY r.rank_position ASC LIMIT $${params.length}`;
-
-  try {
-    const { rows } = await pool.query(query, params);
-    res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+// Minimal AI generate endpoint (mock)
+app.post('/api/ai/generate', express.json(), (req, res) => {
+  const { product_name } = req.body || {};
+  const text = `Mock script for ${product_name || 'product'} — generated by stub.`;
+  res.json({
+    text,
+    model: 'gemini-3.5-flash',
+    provider: 'gemini',
+    tokens: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
+    costUsd: 0,
+  });
 });
 
-app.use('/storage/videos', express.static(path.join(__dirname, 'storage', 'videos')));
-app.use('/storage/stock_videos', express.static(path.join(__dirname, 'storage', 'stock_videos')));
+// Hook studio endpoints with PostgreSQL Database Persistence (Supabase)
+const pool = require('./config/db');
 
-const { generateVeoScriptAndPrompt, renderVeoVideo } = require('./services/geminiVideoService');
-
-// Step 1 -> 2: Draft Script & Veo Prompt using AI
-app.post('/api/videos/draft-script', async (req, res) => {
-  let { productId, productName, name, platform, price } = req.body || {};
-
-  try {
-    let product = null;
-
-    if (productId) {
-      const { rows } = await pool.query('SELECT * FROM products WHERE id = $1', [productId]);
-      if (rows.length > 0) product = rows[0];
-    }
-
-    if (!product && (productName || name)) {
-      const pName = productName || name;
-      const { rows } = await pool.query('SELECT * FROM products WHERE name ILIKE $1 LIMIT 1', [`%${pName}%`]);
-      if (rows.length > 0) product = rows[0];
-    }
-
-    if (!product) {
-      const { rows } = await pool.query('SELECT * FROM products ORDER BY id ASC LIMIT 1');
-      if (rows.length > 0) {
-        product = rows[0];
-      } else {
-        product = {
-          id: 1,
-          name: productName || name || 'Vitamin C Serum 30ml',
-          platform: platform || 'tiktok',
-          price: price || '299',
-          image_url: 'https://images.unsplash.com/photo-1620916566398-39f1143ab7be?w=800',
-        };
-      }
-    }
-
-    const scriptData = await generateVeoScriptAndPrompt(product);
-
-    const { rows: vRows } = await pool.query(
-      `INSERT INTO videos (product_id, status, script_text, veo_prompt, caption, hashtags, created_at, updated_at)
-       VALUES ($1, 'draft_script', $2, $3, $4, $5, NOW(), NOW())
-       RETURNING *`,
-      [product.id, scriptData.scriptText, scriptData.veoPrompt, scriptData.caption, scriptData.hashtags]
-    );
-
-    res.json({
-      ...vRows[0],
-      product_name: product.name,
-      platform: product.platform,
-      price: product.price,
-      image_url: product.image_url,
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Step 2: Edit Script / Veo Prompt
-app.patch('/api/videos/:id/script', async (req, res) => {
-  const { id } = req.params;
-  const { scriptText, veoPrompt, caption, hashtags } = req.body;
-
+app.get('/api/hook-studio', async (_req, res) => {
   try {
     const { rows } = await pool.query(
-      `UPDATE videos 
-       SET script_text = COALESCE($1, script_text),
-           veo_prompt = COALESCE($2, veo_prompt),
-           caption = COALESCE($3, caption),
-           hashtags = COALESCE($4, hashtags),
-           updated_at = NOW()
-       WHERE id = $5 RETURNING *`,
-      [scriptText, veoPrompt, caption, hashtags, id]
+      'SELECT * FROM hook_studio_projects ORDER BY created_at DESC'
     );
-    if (rows.length === 0) return res.status(404).json({ error: 'Video not found' });
-    res.json(rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Step 3 -> 4: User Approves Prompt -> Call Google Veo 3.1 & Save to Library
-app.post('/api/videos/:id/approve-to-veo', async (req, res) => {
-  const { id } = req.params;
-
-  try {
-    const { rows: vRows } = await pool.query(
-      `SELECT v.*, p.name AS product_name, p.platform, p.price, p.image_url
-       FROM videos v JOIN products p ON v.product_id = p.id
-       WHERE v.id = $1`,
-      [id]
-    );
-    if (vRows.length === 0) return res.status(404).json({ error: 'Video not found' });
-    const video = vRows[0];
-
-    await pool.query("UPDATE videos SET status = 'generating', updated_at = NOW() WHERE id = $1", [id]);
-
-    const renderResult = await renderVeoVideo({
-      videoId: id,
-      prompt: video.veo_prompt || `Commercial 9:16 vertical video of ${video.product_name}`,
-      product: { name: video.product_name, platform: video.platform, price: video.price },
+    const projects = rows.map((r) => {
+      const paths = Array.isArray(r.image_paths) ? r.image_paths : (typeof r.image_paths === 'string' ? JSON.parse(r.image_paths || '[]') : []);
+      const urls = paths.map((p) => `/storage/hook_studio/${path.basename(p)}`);
+      return {
+        id: r.id,
+        product_link: r.product_link,
+        platform: r.platform,
+        product_name: r.product_name,
+        target_audience: r.target_audience,
+        video_length: r.video_length,
+        campaign_goal: r.campaign_goal,
+        image_paths: paths,
+        image_urls: urls,
+        storyboard: Array.isArray(r.storyboard) ? r.storyboard : (typeof r.storyboard === 'string' ? JSON.parse(r.storyboard || '[]') : []),
+        script_text: r.script_text,
+        hook_script: r.hook_script,
+        caption: r.caption,
+        hashtags: r.hashtags,
+        custom_prompt: r.custom_prompt,
+        status: r.status,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      };
     });
-
-    const { rows: updated } = await pool.query(
-      `UPDATE videos 
-       SET status = 'in_library', file_path = $1, updated_at = NOW()
-       WHERE id = $2 RETURNING *`,
-      [renderResult.filePath, id]
-    );
-
-    res.json({
-      ...updated[0],
-      product_name: video.product_name,
-      platform: video.platform,
-      price: video.price,
-      image_url: video.image_url,
-    });
+    res.json(projects);
   } catch (err) {
-    await pool.query("UPDATE videos SET status = 'draft_script' WHERE id = $1", [id]);
-    res.status(500).json({ error: err.message });
+    console.error('Failed to get hook studio projects:', err);
+    res.status(500).json({ error: 'Failed to retrieve projects' });
   }
 });
 
-// Step 4 & 5: Video Library & List
-app.get('/api/videos', async (req, res) => {
-  const status = req.query.status || 'all';
-  let query = `
-    SELECT v.id, v.product_id, v.status, v.file_path, v.script_text, v.veo_prompt, v.caption, v.hashtags,
-           v.thumbnail_url, v.created_at, v.updated_at,
-           p.name AS product_name, p.platform, p.price, p.image_url, p.commission_rate
-    FROM videos v
-    JOIN products p ON v.product_id = p.id
-  `;
-  const params = [];
-
-  if (status !== 'all') {
-    params.push(status);
-    query += ` WHERE v.status = $${params.length}`;
-  }
-
-  query += ' ORDER BY v.created_at DESC';
-
+// Create a new Hook Studio project and persist to PostgreSQL
+app.post('/api/hook-studio', upload.array('images', 6), async (req, res) => {
   try {
-    const { rows } = await pool.query(query, params);
-    res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    const files = Array.isArray(req.files) ? req.files : [];
+    const image_paths = files.map((f) => path.join(HOOK_IMG_DIR, f.filename));
+    const image_urls = files.map((f) => `/storage/hook_studio/${f.filename}`);
+    const customPrompt = req.body?.storyboardPrompt || req.body?.customPrompt || '';
+    const canGenerate = hookService && typeof hookService.generateHookStudioContent === 'function';
+    const status = canGenerate ? 'processing' : (files.length ? 'images_uploaded' : 'created');
+    const productLink = req.body?.productLink || req.body?.product_link || '';
+    const platform = req.body?.platform || 'tiktok';
+    const productName = req.body?.productName || req.body?.product_name || '';
 
-// Step 5: Delete Video from Library
-app.delete('/api/videos/:id', async (req, res) => {
-  const { id } = req.params;
-  try {
-    const { rows } = await pool.query('SELECT file_path FROM videos WHERE id = $1', [id]);
-    if (rows.length > 0 && rows[0].file_path) {
-      try {
-        if (fs.existsSync(rows[0].file_path)) fs.unlinkSync(rows[0].file_path);
-      } catch {}
-    }
-    await pool.query('DELETE FROM posts WHERE video_id = $1', [id]);
-    await pool.query('DELETE FROM videos WHERE id = $1', [id]);
-    res.json({ success: true, message: 'Video deleted successfully' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Step 6: Update Pre-Post Caption & Hashtags
-app.patch('/api/videos/:id/caption', async (req, res) => {
-  const { id } = req.params;
-  const { caption, hashtags } = req.body;
-  try {
     const { rows } = await pool.query(
-      `UPDATE videos 
-       SET caption = COALESCE($1, caption),
-           hashtags = COALESCE($2, hashtags),
-           updated_at = NOW()
-       WHERE id = $3 RETURNING *`,
-      [caption, hashtags, id]
-    );
-    if (rows.length === 0) return res.status(404).json({ error: 'Video not found' });
-    res.json(rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Step 7: Final Approve & Post
-app.post('/api/videos/:id/approve-post', async (req, res) => {
-  const { id } = req.params;
-  try {
-    const { rows: vRows } = await pool.query(
-      `SELECT v.*, p.platform, p.name AS product_name
-       FROM videos v JOIN products p ON v.product_id = p.id
-       WHERE v.id = $1`,
-      [id]
-    );
-    if (vRows.length === 0) return res.status(404).json({ error: 'Video not found' });
-    const video = vRows[0];
-
-    await pool.query("UPDATE videos SET status = 'posted', updated_at = NOW() WHERE id = $1", [id]);
-
-    const { rows: postRows } = await pool.query(
-      `INSERT INTO posts (video_id, platform, status, posted_at, views, clicks, conversions, result)
-       VALUES ($1, $2, 'posted', NOW(), 0, 0, 0, $3)
-       RETURNING *`,
-      [id, video.platform, JSON.stringify({ message: 'Posted via Video Studio', caption: video.caption })]
+      `INSERT INTO hook_studio_projects (
+        product_link, platform, product_name, image_paths, storyboard,
+        script_text, hook_script, caption, hashtags, custom_prompt, status
+      ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10, $11)
+      RETURNING *`,
+      [
+        productLink,
+        platform,
+        productName,
+        JSON.stringify(image_paths),
+        JSON.stringify([]),
+        '',
+        '',
+        '',
+        '',
+        customPrompt,
+        status,
+      ]
     );
 
-    res.json({ success: true, status: 'posted', post: postRows[0] });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    const proj = rows[0];
+    proj.image_paths = image_paths;
+    proj.image_urls = image_urls;
+    proj.storyboard = [];
 
-// Legacy backward-compatibility endpoints
-app.post('/api/videos/generate', async (req, res) => {
-  const { product_id } = req.body;
-  if (!product_id) return res.status(400).json({ error: 'product_id is required' });
+    res.json(proj);
 
-  try {
-    const { rows: prods } = await pool.query('SELECT * FROM products WHERE id = $1', [product_id]);
-    if (prods.length === 0) return res.status(404).json({ error: 'Product not found' });
-    const product = prods[0];
+    // Fire-and-forget: AI background generation with real-time DB updates
+    if (canGenerate) {
+      (async () => {
+        try {
+          console.log(`[Hook Studio] Starting AI generation for project #${proj.id}...`);
 
-    const scriptData = await generateVeoScriptAndPrompt(product);
-    const { rows: vRows } = await pool.query(
-      `INSERT INTO videos (product_id, status, script_text, veo_prompt, caption, hashtags, created_at, updated_at)
-       VALUES ($1, 'draft_script', $2, $3, $4, $5, NOW(), NOW())
-       RETURNING *`,
-      [product_id, scriptData.scriptText, scriptData.veoPrompt, scriptData.caption, scriptData.hashtags]
-    );
+          // Step 1: Analyze product page + generate storyboard scenes & scripts
+          const content = await hookService.generateHookStudioContent({
+            productLink: proj.product_link,
+            productName: proj.product_name,
+            platform: proj.platform,
+            imagePaths: proj.image_paths,
+          });
 
-    res.json({ video_id: vRows[0].id, status: 'draft_script', script: scriptData });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+          const finalName = content.productName || proj.product_name;
+          const targetAudience = content.targetAudience || 'Men & Women, 18-45, Fashion & Lifestyle Shoppers';
+          const videoLength = content.videoLength || '45–60 seconds';
+          const campaignGoal = content.campaignGoal || 'Highlight maximum comfort and style to drive purchases.';
+          const storyboard = content.storyboard || [];
+          const hookScript = content.hookScript || '';
+          const scriptText = content.scriptText || '';
+          const caption = content.caption || '';
+          const hashtags = content.hashtags || '';
 
-app.patch('/api/videos/:id/review', async (req, res) => {
-  const { id } = req.params;
-  const { action } = req.body;
-  const newStatus = action === 'approve' ? 'approved' : 'rejected';
-  try {
-    const { rowCount } = await pool.query('UPDATE videos SET status = $1 WHERE id = $2', [newStatus, id]);
-    if (rowCount === 0) return res.status(404).json({ error: 'Video not found' });
-    res.json({ id: parseInt(id), status: newStatus });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+          // Step 2: Configure storyboard scenes
+          const updatedScenes = await hookService.runStoryboardImageGeneration({
+            storyboard,
+            productName: finalName,
+            platform: proj.platform,
+            hookScript,
+            projectId: proj.id,
+            dir: HOOK_IMG_DIR,
+            imagePaths: proj.image_paths,
+            customPrompt: proj.custom_prompt,
+          });
 
-app.post('/api/videos/:id/post', async (req, res) => {
-  try {
-    const result = await postVideo(parseInt(req.params.id));
-    res.json(result);
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.post('/api/analytics/sync', async (_req, res) => {
-  try {
-    const count = await runAnalyticsSync();
-    res.json({ synced: count });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/analytics/summary', async (_req, res) => {
-  try {
-    const { rows: allPosts } = await pool.query('SELECT * FROM posts');
-    
-    let total_views = 0;
-    let total_clicks = 0;
-    let total_conversions = 0;
-    const trendMap = {};
-
-    for (const p of allPosts) {
-      const v = parseInt(p.views) || 0;
-      const c = parseInt(p.clicks) || 0;
-      const cv = parseInt(p.conversions) || 0;
-      total_views += v;
-      total_clicks += c;
-      total_conversions += cv;
-
-      const dateStr = p.posted_at ? new Date(p.posted_at).toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
-      if (!trendMap[dateStr]) {
-        trendMap[dateStr] = { date: dateStr, views: 0, clicks: 0, conversions: 0 };
-      }
-      trendMap[dateStr].views += v;
-      trendMap[dateStr].clicks += c;
-      trendMap[dateStr].conversions += cv;
-    }
-
-    const { rows: topProducts } = await pool.query(`
-      SELECT p.id, p.name, p.platform, 
-             SUM(po.views) as views, 
-             SUM(po.clicks) as clicks, 
-             SUM(po.conversions) as conversions
-      FROM products p
-      JOIN videos v ON p.id = v.product_id
-      JOIN posts po ON v.id = po.video_id
-      GROUP BY p.id, p.name, p.platform
-      ORDER BY conversions DESC, views DESC
-      LIMIT 5
-    `);
-
-    const trend = Object.values(trendMap).sort((a, b) => a.date.localeCompare(b.date));
-
-    res.json({
-      totals: {
-        total_posts: allPosts.length,
-        total_views,
-        total_clicks,
-        total_conversions,
-      },
-      topProducts: topProducts.map((p) => ({
-        ...p,
-        views: parseInt(p.views) || 0,
-        clicks: parseInt(p.clicks) || 0,
-        conversions: parseInt(p.conversions) || 0,
-      })),
-      trend,
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message || 'Database query error' });
-  }
-});
-
-app.get('/api/ai/usage', async (_req, res) => {
-  try {
-    const summary = await getAiUsageSummary();
-    res.json(summary);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-const { runGeminiInference, generateProductScript } = require('./services/geminiAiService');
-const { runOpenCodeInference, generateProductScriptOpenCode } = require('./services/openCodeService');
-const { clearMockAiLogs } = require('./services/aiUsageTracker');
-
-app.post('/api/ai/generate', async (req, res) => {
-  const {
-    prompt,
-    product_name,
-    platform = 'tiktok',
-    price = '',
-    provider = 'gemini',
-    model = 'gemini-3.5-flash',
-  } = req.body;
-
-  try {
-    let result;
-    if (provider === 'opencode' || model.toLowerCase().includes('opencode')) {
-      if (product_name) {
-        result = await generateProductScriptOpenCode({
-          productName: product_name,
-          platform,
-          price,
-          model: model || 'opencode-default',
-        });
-      } else {
-        result = await runOpenCodeInference({
-          prompt: prompt || 'คิดแคปชั่นโปรโมทสินค้า affiliate ปังๆ 1 ประโยค',
-          model: model || 'opencode-default',
-          operation: 'prompt_generation',
-          contextName: (prompt || 'Custom Prompt').slice(0, 40),
-        });
-      }
-    } else {
-      if (product_name) {
-        result = await generateProductScript({ productName: product_name, platform, price });
-      } else {
-        result = await runGeminiInference({
-          prompt: prompt || 'คิดแคปชั่นโปรโมทสินค้า affiliate ปังๆ 1 ประโยค',
-          model: model || 'gemini-3.5-flash',
-          operation: 'prompt_generation',
-          contextName: (prompt || 'Custom Prompt').slice(0, 40),
-        });
-      }
-    }
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message || 'AI Generation failed' });
-  }
-});
-
-app.post('/api/ai/usage/clear', async (_req, res) => {
-  try {
-    await clearMockAiLogs();
-    res.json({ success: true, message: 'All mock logs cleared' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/ai/usage/simulate', async (req, res) => {
-  const { operation = 'prompt_generation', model = 'gemini-3.5-flash', context_name = 'Test AI Script Generation' } = req.body;
-  try {
-    const pTokens = Math.floor(Math.random() * 400) + 350;
-    const cTokens = Math.floor(Math.random() * 250) + 200;
-    const log = await logAiUsage({
-      operation,
-      model,
-      promptTokens: pTokens,
-      completionTokens: cTokens,
-      contextName: context_name,
-      status: 'success',
-    });
-    res.json({ success: true, log });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-const multer = require('multer');
-const {
-  getStockVideos,
-  addStockVideo,
-  deleteStockVideo,
-  seedInitialStockVideosIfEmpty,
-} = require('./services/stockVideoService');
-
-const stockStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    const dir = path.join(__dirname, 'storage', 'stock_videos');
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    cb(null, dir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.mp4';
-    cb(null, `upload_${Date.now()}${ext}`);
-  },
-});
-const uploadStock = multer({ storage: stockStorage, limits: { fileSize: 50 * 1024 * 1024 } });
-
-app.get('/api/stock-videos', async (req, res) => {
-  const { category = 'all', search = '' } = req.query;
-  try {
-    const list = await getStockVideos({ category, search });
-    res.json(list);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/stock-videos/upload', uploadStock.single('video'), async (req, res) => {
-  try {
-    const { title, category = 'showcase', duration = '5', tags = '' } = req.body;
-    if (!req.file) return res.status(400).json({ error: 'Video file required' });
-
-    const newStock = await addStockVideo({
-      title: title || req.file.originalname,
-      category,
-      durationSeconds: parseFloat(duration) || 5.0,
-      filePath: req.file.path,
-      tags,
-      source: 'upload',
-    });
-    res.json(newStock);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/stock-videos', async (req, res) => {
-  try {
-    const { title, category = 'showcase', duration = 5, file_path, thumbnail_url = '', tags = '', source = 'curated' } = req.body;
-    if (!title || !file_path) return res.status(400).json({ error: 'title and file_path required' });
-
-    const newStock = await addStockVideo({
-      title,
-      category,
-      durationSeconds: parseFloat(duration) || 5.0,
-      filePath: file_path,
-      thumbnailUrl: thumbnail_url,
-      tags,
-      source,
-    });
-    res.json(newStock);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.delete('/api/stock-videos/:id', async (req, res) => {
-  try {
-    const result = await deleteStockVideo(parseInt(req.params.id));
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-async function autoSeedIfEmpty() {
-  try {
-    const { rows } = await pool.query('SELECT COUNT(*) FROM products');
-    if (parseInt(rows[0].count) === 0) {
-      console.log('[Auto-Seed] Seeding sample products, rankings & initial posts...');
-      const tt = await tiktokCollector.fetchProducts();
-      const sp = await shopeeCollector.fetchProducts();
-      await saveProducts([...tt, ...sp]);
-      await runRanking();
-
-      // Seed a few sample videos & posts so graphs/reviews have data immediately
-      const { rows: prods } = await pool.query('SELECT id, name, platform, price FROM products LIMIT 4');
-      const now = Date.now();
-      
-      for (let i = 0; i < prods.length; i++) {
-        const p = prods[i];
-        const status = i === 0 ? 'posted' : i === 1 ? 'approved' : 'completed';
-        const { rows: vRows } = await pool.query(
-          `INSERT INTO videos (product_id, status, file_path) VALUES ($1, $2, $3) RETURNING id`,
-          [p.id, status, path.join(__dirname, 'storage', 'videos', `${p.id}.mp4`)]
-        );
-        const vId = vRows[0].id;
-        
-        if (i < 3) {
-          const views = (i + 1) * 1250;
-          const clicks = Math.floor(views * 0.08);
-          const conversions = Math.floor(clicks * 0.12);
-          const postDate = new Date(now - (3 - i) * 86400000 * 2).toISOString();
+          // Save final completed project to Database
           await pool.query(
-            `INSERT INTO posts (video_id, platform, status, posted_at, views, clicks, conversions, result)
-             VALUES ($1, $2, 'posted', $3, $4, $5, $6, $7)`,
-            [vId, p.platform, postDate, views, clicks, conversions, JSON.stringify({ message: 'Auto-seeded post' })]
+            `UPDATE hook_studio_projects SET
+              product_name = $1,
+              target_audience = $2,
+              video_length = $3,
+              campaign_goal = $4,
+              storyboard = $5::jsonb,
+              hook_script = $6,
+              script_text = $7,
+              caption = $8,
+              hashtags = $9,
+              status = 'done',
+              updated_at = NOW()
+            WHERE id = $10`,
+            [
+              finalName,
+              targetAudience,
+              videoLength,
+              campaignGoal,
+              JSON.stringify(updatedScenes || storyboard),
+              hookScript,
+              scriptText,
+              caption,
+              hashtags,
+              proj.id,
+            ]
+          );
+
+          console.log(`[Hook Studio] Project #${proj.id} saved to PostgreSQL database.`);
+        } catch (err) {
+          console.error(`[Hook Studio] Background generation failed for project #${proj.id}:`, err);
+          await pool.query(
+            "UPDATE hook_studio_projects SET status = 'failed', updated_at = NOW() WHERE id = $1",
+            [proj.id]
           );
         }
-      }
-      console.log('[Auto-Seed] Ready! All demo data initialized.');
+      })();
+    }
+  } catch (err) {
+    console.error('Failed to create hook project in DB:', err);
+    res.status(500).json({ error: 'Failed to create hook project' });
+  }
+});
+
+app.patch('/api/hook-studio/:id', express.json(), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { rows: existing } = await pool.query('SELECT * FROM hook_studio_projects WHERE id = $1', [id]);
+    if (!existing.length) return res.status(404).json({ error: 'Not found' });
+
+    const p = existing[0];
+    const productName = req.body.productName !== undefined ? req.body.productName : p.product_name;
+    const productLink = req.body.productLink !== undefined ? req.body.productLink : p.product_link;
+    const platform = req.body.platform !== undefined ? req.body.platform : p.platform;
+    const hookScript = req.body.hookScript !== undefined ? req.body.hookScript : p.hook_script;
+    const scriptText = req.body.scriptText !== undefined ? req.body.scriptText : p.script_text;
+    const caption = req.body.caption !== undefined ? req.body.caption : p.caption;
+    const hashtags = req.body.hashtags !== undefined ? req.body.hashtags : p.hashtags;
+    const storyboard = req.body.storyboard !== undefined ? req.body.storyboard : p.storyboard;
+
+    const { rows: updated } = await pool.query(
+      `UPDATE hook_studio_projects SET
+        product_name = $1,
+        product_link = $2,
+        platform = $3,
+        hook_script = $4,
+        script_text = $5,
+        caption = $6,
+        hashtags = $7,
+        storyboard = $8::jsonb,
+        updated_at = NOW()
+      WHERE id = $9
+      RETURNING *`,
+      [
+        productName,
+        productLink,
+        platform,
+        hookScript,
+        scriptText,
+        caption,
+        hashtags,
+        JSON.stringify(storyboard),
+        id,
+      ]
+    );
+
+    res.json(updated[0]);
+  } catch (err) {
+    console.error('Failed to update project in DB:', err);
+    res.status(500).json({ error: 'Failed to update project' });
+  }
+});
+
+app.delete('/api/hook-studio/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    await pool.query('DELETE FROM hook_studio_projects WHERE id = $1', [id]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Failed to delete project from DB:', err);
+    res.status(500).json({ error: 'Failed to delete project' });
+  }
+});
+
+app.post('/api/hook-studio/:id/storyboard-images', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { rows } = await pool.query('SELECT * FROM hook_studio_projects WHERE id = $1', [id]);
+    if (!rows.length) return res.status(404).json({ error: 'Not found' });
+    const p = rows[0];
+
+    const imagePaths = Array.isArray(p.image_paths) ? p.image_paths : JSON.parse(p.image_paths || '[]');
+    const dir = HOOK_IMG_DIR;
+
+    if (hookService && typeof hookService.runStoryboardImageGeneration === 'function') {
+      await pool.query("UPDATE hook_studio_projects SET status = 'generating_images', updated_at = NOW() WHERE id = $1", [id]);
+
+      const updatedScenes = await hookService.runStoryboardImageGeneration({
+        storyboard: p.storyboard || [],
+        productName: p.product_name || '',
+        platform: p.platform || 'tiktok',
+        hookScript: p.hook_script || '',
+        projectId: p.id,
+        dir,
+        imagePaths,
+        customPrompt: p.custom_prompt || '',
+      });
+
+      await pool.query(
+        "UPDATE hook_studio_projects SET storyboard = $1::jsonb, status = 'done', updated_at = NOW() WHERE id = $2",
+        [JSON.stringify(updatedScenes), id]
+      );
+
+      return res.json({ ok: true, storyboard: updatedScenes });
     }
 
-    // Seed stock video library if empty
-    await seedInitialStockVideosIfEmpty();
+    return res.status(501).json({ error: 'Image service not available' });
   } catch (err) {
-    console.warn('[Auto-Seed note]:', err.message);
+    console.error('Storyboard image generation failed:', err);
+    res.status(500).json({ error: 'Generation failed' });
   }
-}
-
-app.listen(PORT, async () => {
-  console.log(`Backend running on :${PORT}`);
-  await autoSeedIfEmpty();
 });
+
+app.post('/api/hook-studio/:id/kling-video', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { rows } = await pool.query('SELECT * FROM hook_studio_projects WHERE id = $1', [id]);
+    if (!rows.length) return res.status(404).json({ error: 'Not found' });
+
+    await pool.query(
+      "UPDATE hook_studio_projects SET status = 'processing', updated_at = NOW() WHERE id = $1",
+      [id]
+    );
+
+    const clips = await generateStoryboardVideos(rows[0]);
+    await pool.query(
+      "UPDATE hook_studio_projects SET status = 'done', updated_at = NOW() WHERE id = $1",
+      [id]
+    );
+    res.json({ ok: true, clips });
+  } catch (err) {
+    console.error('Kling storyboard video generation failed:', err);
+    const id = Number(req.params.id);
+    await pool.query(
+      "UPDATE hook_studio_projects SET status = 'failed', updated_at = NOW() WHERE id = $1",
+      [id]
+    ).catch(() => {});
+    res.status(500).json({ error: err.message || 'Kling video generation failed' });
+  }
+});
+
+// Pipeline & Workflow API
+app.get('/api/workflow', async (_req, res) => {
+  try {
+    const PIPELINE_STEPS = [
+      { key: 'script', label: 'สคริปต์', icon: '📝' },
+      { key: 'voiceover', label: 'พากย์เสียง', icon: '🎙️' },
+      { key: 'render', label: 'ประกอบคลิป', icon: '🎬' },
+      { key: 'library', label: 'คลังวิดีโอ', icon: '📦' },
+      { key: 'posted', label: 'โพสต์แล้ว', icon: '🚀' },
+    ];
+
+    const { rows: videos } = await pool.query(`
+      SELECT 
+        v.id,
+        v.product_id,
+        COALESCE(p.name, 'สินค้า #' || v.product_id) AS product_name,
+        COALESCE(p.platform, 'tiktok') AS platform,
+        COALESCE(p.price, '0.00') AS price,
+        v.status,
+        v.tts_status,
+        v.script_text,
+        v.file_path,
+        v.audio_path,
+        v.created_at,
+        v.updated_at
+      FROM videos v
+      LEFT JOIN products p ON v.product_id = p.id
+      ORDER BY v.created_at DESC
+    `);
+
+    let hookProjects = [];
+    try {
+      const { rows } = await pool.query(`
+        SELECT 
+          id,
+          0 AS product_id,
+          COALESCE(product_name, 'โปรเจกต์ Hook #' || id) AS product_name,
+          platform,
+          '0.00' AS price,
+          status,
+          '' AS tts_status,
+          script_text,
+          hook_script,
+          created_at,
+          updated_at
+        FROM hook_studio_projects
+        ORDER BY created_at DESC
+      `);
+      hookProjects = rows;
+    } catch (e) {
+      console.warn('Could not query hook_studio_projects for workflow:', e.message);
+    }
+
+    const formattedVideos = [];
+
+    // Format items from videos table
+    for (const v of videos) {
+      const hasScript = !!v.script_text;
+      const isScriptProgress = v.status === 'generating_script' || v.status === 'draft_script';
+      const isScriptFailed = v.status === 'failed' && !hasScript;
+
+      const hasVoiceover = v.tts_status === 'completed' || !!v.audio_path;
+      const isVoiceoverProgress = v.tts_status === 'generating' || v.tts_status === 'processing';
+      const isVoiceoverFailed = v.tts_status === 'failed';
+
+      const hasRender = v.status === 'completed' || v.status === 'in_library' || v.status === 'approved' || v.status === 'posted' || !!v.file_path;
+      const isRenderProgress = v.status === 'processing' || v.status === 'generating';
+      const isRenderFailed = v.status === 'failed' && !hasRender && !isVoiceoverFailed;
+
+      const isLibrary = v.status === 'in_library' || v.status === 'approved' || v.status === 'posted';
+      const isPosted = v.status === 'posted';
+
+      const steps = [
+        {
+          key: 'script',
+          label: 'สคริปต์',
+          icon: '📝',
+          done: hasScript,
+          inProgress: isScriptProgress,
+          failed: isScriptFailed,
+        },
+        {
+          key: 'voiceover',
+          label: 'พากย์เสียง',
+          icon: '🎙️',
+          done: hasVoiceover,
+          inProgress: isVoiceoverProgress,
+          failed: isVoiceoverFailed,
+        },
+        {
+          key: 'render',
+          label: 'ประกอบคลิป',
+          icon: '🎬',
+          done: hasRender,
+          inProgress: isRenderProgress,
+          failed: isRenderFailed,
+        },
+        {
+          key: 'library',
+          label: 'คลังวิดีโอ',
+          icon: '📦',
+          done: isLibrary,
+          inProgress: false,
+          failed: false,
+        },
+        {
+          key: 'posted',
+          label: 'โพสต์แล้ว',
+          icon: '🚀',
+          done: isPosted,
+          inProgress: v.status === 'posting',
+          failed: false,
+        },
+      ];
+
+      let current_step = 'script';
+      if (isPosted) current_step = 'posted';
+      else if (isLibrary || hasRender) current_step = 'library';
+      else if (hasVoiceover) current_step = 'render';
+      else if (hasScript) current_step = 'voiceover';
+
+      formattedVideos.push({
+        id: v.id,
+        product_id: v.product_id,
+        product_name: v.product_name,
+        platform: v.platform,
+        price: v.price,
+        status: v.status,
+        tts_status: v.tts_status || '',
+        current_step,
+        created_at: v.created_at,
+        updated_at: v.updated_at || v.created_at,
+        steps,
+      });
+    }
+
+    // Format items from hook_studio_projects
+    for (const h of hookProjects) {
+      const hasScript = !!h.hook_script || !!h.script_text;
+      const isDone = h.status === 'done';
+      const isFailed = h.status === 'failed';
+
+      const steps = [
+        {
+          key: 'script',
+          label: 'สคริปต์',
+          icon: '📝',
+          done: hasScript,
+          inProgress: h.status === 'processing' && !hasScript,
+          failed: isFailed && !hasScript,
+        },
+        {
+          key: 'voiceover',
+          label: 'พากย์เสียง',
+          icon: '🎙️',
+          done: !!h.hook_script,
+          inProgress: false,
+          failed: false,
+        },
+        {
+          key: 'render',
+          label: 'ประกอบคลิป',
+          icon: '🎬',
+          done: isDone,
+          inProgress: h.status === 'generating_images',
+          failed: isFailed,
+        },
+        {
+          key: 'library',
+          label: 'คลังวิดีโอ',
+          icon: '📦',
+          done: isDone,
+          inProgress: false,
+          failed: false,
+        },
+        {
+          key: 'posted',
+          label: 'โพสต์แล้ว',
+          icon: '🚀',
+          done: false,
+          inProgress: false,
+          failed: false,
+        },
+      ];
+
+      let current_step = 'script';
+      if (isDone) current_step = 'library';
+      else if (hasScript) current_step = 'render';
+
+      formattedVideos.push({
+        id: 10000 + h.id,
+        product_id: h.product_id,
+        product_name: `[Hook Studio] ${h.product_name}`,
+        platform: h.platform,
+        price: h.price,
+        status: h.status,
+        tts_status: '',
+        current_step,
+        created_at: h.created_at,
+        updated_at: h.updated_at || h.created_at,
+        steps,
+      });
+    }
+
+    // Sort all by updated_at descending
+    formattedVideos.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+
+    // Calculate step counts
+    const counts = {
+      total: formattedVideos.length,
+      script: 0,
+      voiceover: 0,
+      render: 0,
+      library: 0,
+      posted: 0,
+    };
+
+    for (const item of formattedVideos) {
+      for (const step of item.steps) {
+        if (step.done) {
+          counts[step.key] = (counts[step.key] || 0) + 1;
+        }
+      }
+    }
+
+    // Running jobs
+    const running = formattedVideos.filter(
+      (v) => v.steps.some((s) => s.inProgress) || v.status === 'processing' || v.status === 'generating' || v.status === 'generating_images'
+    );
+
+    res.json({
+      steps: PIPELINE_STEPS,
+      counts,
+      running,
+      videos: formattedVideos,
+    });
+  } catch (err) {
+    console.error('Workflow API error:', err);
+    res.status(500).json({ error: 'Failed to fetch workflow data' });
+  }
+});
+
+// Videos API
+app.get('/api/videos', async (_req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT v.*, p.name AS product_name, p.platform, p.price, p.image_url
+      FROM videos v
+      LEFT JOIN products p ON v.product_id = p.id
+      ORDER BY v.created_at DESC
+    `);
+    res.json(rows);
+  } catch (err) {
+    console.error('Failed to get videos:', err);
+    res.status(500).json({ error: 'Failed to get videos' });
+  }
+});
+
+// Rankings / Products API
+app.get('/api/rankings', async (_req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT 
+        id,
+        id AS product_id,
+        name,
+        platform,
+        price,
+        commission_rate,
+        sales_count,
+        image_url,
+        created_at
+      FROM products
+      ORDER BY sales_count DESC, id DESC
+    `);
+    res.json(rows);
+  } catch (err) {
+    console.error('Failed to get rankings:', err);
+    res.status(500).json({ error: 'Failed to get rankings' });
+  }
+});
+
+// Other common endpoints used by frontend
+app.get('/api/settings', (_req, res) => res.json([]));
+app.get('/api/analytics/summary', (_req, res) => res.json({ totals: {}, counts: {}, trend: [] }));
+app.post('/api/links/submit', express.json(), (_req, res) => res.json({ ok: true }));
+app.post('/api/rank', (_req, res) => res.json({ ok: true }));
+
+// Simple catch-all API stub to prevent frontend "Failed to fetch" when backend
+// is temporarily missing full implementations. Return 404 for unknown API
+// endpoints so client code that checks `res.ok` will treat them as failures
+// (and avoid assigning unexpected objects to arrays used with `.map`).
+app.all('/api/*', (req, res) => {
+  const msg = `Backend stub: ${req.method} ${req.path} — endpoint not implemented on this dev server.`;
+  res.status(404).json({ ok: false, message: msg });
+});
+
+// Serve hook_studio images if present
+if (!fs.existsSync(HOOK_IMG_DIR)) {
+  try { fs.mkdirSync(HOOK_IMG_DIR, { recursive: true }); } catch (e) {}
+}
+app.use('/storage/hook_studio', express.static(HOOK_IMG_DIR));
+app.use('/storage/videos', express.static(path.join(__dirname, 'storage', 'videos')));
+
+app.listen(PORT, () => console.log(`Backend (stub) running on :${PORT}`));
+
+module.exports = app;

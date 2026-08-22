@@ -1,4 +1,5 @@
 const { logAiUsage } = require('./aiUsageTracker');
+const { getSetting, renderTemplate } = require('./settingsService');
 const dotenv = require('dotenv');
 
 function getOpenCodeConfig() {
@@ -92,15 +93,12 @@ async function generateProductScriptOpenCode({
   price = '',
   model = 'deepseek-v4-flash-free',
 }) {
-  const prompt = `คุณคือผู้เชี่ยวชาญด้าน Affiliate Marketing บน ${platform.toUpperCase()}
-ช่วยแต่งบทสคริปต์วิดีโอสั้น (Short Video Script) ความยาว 20-30 วินาที สำหรับโปรโมทสินค้า:
-- ชื่อสินค้า: "${productName}"
-${price ? `- ราคา: ${price} บาท` : ''}
-
-รูปแบบผลลัพธ์ที่ต้องการ (ภาษาไทย):
-1. Hook (0-3 วินาที): ประโยคเปิดคลิปที่ดึงดูดคนดูทันที
-2. Problem & Feature (4-15 วินาที): จุดเด่นสินค้า และปัญหาที่ช่วยแก้
-3. Call To Action (16-25 วินาที): เชิญชวนให้กดลิงก์ในตะกร้า/ไบโอ`;
+  const template = await getSetting('prompt.productScript');
+  const prompt = renderTemplate(template, {
+    platform: platform.toUpperCase(),
+    productName,
+    priceLine: price ? `- ราคา: ${price} บาท` : '',
+  });
 
   return runOpenCodeInference({
     prompt,

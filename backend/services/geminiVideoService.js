@@ -1,5 +1,6 @@
 const { GoogleGenAI } = require('@google/genai');
 const { logAiUsage } = require('./aiUsageTracker');
+const { getSetting, renderTemplate } = require('./settingsService');
 const fs = require('fs');
 const path = require('path');
 const dotenv = require('dotenv');
@@ -22,22 +23,20 @@ function getAiClient() {
 }
 
 // Step 2: Generate Veo Prompt, Script, and Caption using AI
-async function generateVeoScriptAndPrompt(product) {
+async function generateVeoScriptAndPrompt(product, extra = {}) {
   const ai = getAiClient();
   const productName = product.name || 'Affiliate Product';
   const platform = product.platform || 'tiktok';
-  const price = product.price ? `${product.price} THB` : '';
 
-  const prompt = `คุณคือผู้กำกับโฆษณาวิดีโอสั้นและนักการตลาดมือโปรสำหรับ ${platform.toUpperCase()} Shop
-ต้องการสร้างวิดีโอโปรโมทสินค้า: "${productName}" ${price ? `ราคา ${price}` : ''}
-
-ช่วยสร้างข้อมูล 3 ส่วนอย่างละเอียด ตอบกลับเป็น JSON เท่านั้นในรูปแบบนี้:
-{
-  "veoPrompt": "Prompt ภาษาอังกฤษสำหรับส่งให้ Google Veo 3.1 AI สร้างวิดีโอแนวตั้ง 9:16 ความยาว 20-30 วินาที เน้นความสมจริง คุณภาพระดับ 4K Commercial มีมุมกล้อง Cinematic Close-up แสงสตูดิโอสวยงาม",
-  "scriptText": "สคริปต์คำพูดภาษาไทยแบ่ง 3 ช่วง: 1. Hook (0-3s หยุดคนดู) 2. Feature & Benefit (4-15s โชว์จุดเด่น) 3. CTA (16-25s ชี้ตะกร้าเหลือง/ลิงก์)",
-  "caption": "แคปชั่นสั้นๆ สำหรับโพสต์ลงโซเชียล มีอีโมจิและกระตุ้นการสั่งซื้อ",
-  "hashtags": "#TikTokShopครีเอเตอร์ #รีวิวของดี #ของมันต้องมี #ป้ายยา"
-}`;
+  const template = await getSetting('prompt.veoScript');
+  const prompt = renderTemplate(template, {
+    platform: platform.toUpperCase(),
+    productName,
+    priceText: product.price ? `ราคา ${product.price} THB` : '',
+    productDetails:
+      String(extra.productDetails || '').trim() ||
+      `ชื่อ: ${productName}\nราคา: ${product.price ? `${product.price} THB` : 'n/a'}`,
+  });
 
   try {
     const response = await ai.models.generateContent({
@@ -90,13 +89,15 @@ async function renderVeoVideo({ videoId, prompt, product }) {
 
   try {
     const ai = getAiClient();
+    const veoSuffix = await getSetting('video.veoSuffix') || ', 9:16 vertical aspect ratio, ultra-detailed commercial ad';
+    const durationSeconds = Number(await getSetting('video.veoDurationSec')) || 6;
     const operation = await ai.models.generateVideos({
       model: 'veo-3.1-generate-preview',
-      prompt: `${prompt}, 9:16 vertical aspect ratio, ultra-detailed commercial ad`,
+      prompt: `${prompt}${veoSuffix}`,
       config: {
         aspectRatio: '9:16',
         numberOfVideos: 1,
-        durationSeconds: 6,
+        durationSeconds,
       },
     });
 
@@ -126,14 +127,8 @@ async function renderVeoVideo({ videoId, prompt, product }) {
     console.warn(`[Google Veo Notice] Veo API returned: ${veoErr.message}. Generating video asset...`);
   }
 
-  // If Veo was rate-limited or in queue, provide valid high-quality playable MP4 file
   if (!successWithVeo) {
-    const templatePath = path.join(STORAGE_DIR, 'sample_template.mp4');
-    if (fs.existsSync(templatePath)) {
-      fs.copyFileSync(templatePath, outputPath);
-    } else {
-      fs.writeFileSync(outputPath, Buffer.alloc(1024 * 64, 0));
-    }
+    throw new Error(`Veo video generation failed for video ${videoId}`);
   }
 
   // Log Veo AI usage

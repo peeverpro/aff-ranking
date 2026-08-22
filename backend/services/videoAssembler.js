@@ -7,6 +7,29 @@ ffmpeg.setFfmpegPath(ffmpegPath);
 
 const OUTPUT_DIR = path.join(__dirname, '..', 'storage', 'videos');
 
+function thaiFontFile() {
+  const candidates = [
+    'C:/Windows/Fonts/tahoma.ttf',
+    'C:/Windows/Fonts/NotoSansThai-Regular.ttf',
+    'C:/Windows/Fonts/LeelawadeeUI.ttf',
+    'C:/Windows/Fonts/arial.ttf',
+  ];
+  for (const c of candidates) {
+    const native = c.replace(/\//g, path.sep);
+    if (fs.existsSync(native)) return c.replace(/:/g, '\\:');
+  }
+  return null;
+}
+
+function stripEmoji(s) {
+  return String(s).replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, '');
+}
+
+function fontPrefix() {
+  const font = thaiFontFile();
+  return font ? `fontfile='${font}'` : '';
+}
+
 function ensureOutputDir() {
   if (!fs.existsSync(OUTPUT_DIR)) fs.mkdirSync(OUTPUT_DIR, { recursive: true });
 }
@@ -48,6 +71,7 @@ async function assembleVideo(clipPaths, product) {
           filter: 'drawtext',
           options: {
             text: product.name,
+            fontfile: fontPrefix(),
             fontsize: 36,
             fontcolor: 'white',
             borderw: 2,
@@ -60,6 +84,7 @@ async function assembleVideo(clipPaths, product) {
           filter: 'drawtext',
           options: {
             text: `฿${product.price}`,
+            fontfile: fontPrefix(),
             fontsize: 28,
             fontcolor: 'yellow',
             borderw: 2,
@@ -72,6 +97,7 @@ async function assembleVideo(clipPaths, product) {
           filter: 'drawtext',
           options: {
             text: 'กดลิงก์ในไบโอ',
+            fontfile: fontPrefix(),
             fontsize: 32,
             fontcolor: 'white',
             borderw: 2,

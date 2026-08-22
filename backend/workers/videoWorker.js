@@ -23,7 +23,7 @@ const worker = new Worker(
       if (rows.length === 0) throw new Error(`Product ${productId} not found`);
       const product = rows[0];
 
-      const prompts = buildPrompt(product);
+      const prompts = await buildPrompt(product);
       const clipPaths = [];
 
       const firstClip = await generateClip(prompts[0].prompt, productId, 0);
